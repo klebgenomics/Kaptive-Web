@@ -1,14 +1,20 @@
 """Serotyping routes module."""
 
+import asyncio
+import bz2
+import gzip
+import lzma
 import re
 import uuid
 from collections.abc import Iterator
 from typing import IO, Any, cast
 
+import numpy as np
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from kaptive.compare import LocusComparator
+from kaptive.core.genome import GenomeAssembly
 from kaptive.plotting import LocusComparisonPlotter, SerotypingResultPlotter
 from kaptive.serotyping import GeneState, KaptiveRow, Pha4geRow, SerotypingProblem, SerotypingResult
 from orjson import OPT_APPEND_NEWLINE, OPT_SERIALIZE_NUMPY, dumps, loads
@@ -26,7 +32,7 @@ logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/serotype", tags=["serotyping"])
 
 # Global memory cache for ephemeral locus comparison tasks
-comparison_tasks = {}
+comparison_tasks: dict[str, dict[str, Any]] = {}
 
 
 # Models ---------------------------------------------------------------------------------------------------------------
@@ -48,6 +54,19 @@ class CompareRequest(BaseModel):
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
+def parse_genome_upload(u_file: UploadFile, genome_id: str, original_fname: str) -> GenomeAssembly:
+    """Parse a raw or compressed (.gz, .bz2, .xz) UploadFile stream into a GenomeAssembly."""
+    stream: IO[bytes] = u_file.file
+    if original_fname.endswith(".gz"):
+        stream = cast(IO[bytes], gzip.GzipFile(fileobj=u_file.file, mode="rb"))
+    elif original_fname.endswith(".bz2"):
+        stream = cast(IO[bytes], bz2.BZ2File(u_file.file, mode="rb"))
+    elif original_fname.endswith(".xz"):
+        stream = cast(IO[bytes], lzma.LZMAFile(u_file.file, mode="rb"))
+
+    return GenomeAssembly.from_stream(stream, id_=genome_id)
+
+
 def summarise_result(result: SerotypingResult) -> str:
     """Generates a markdown-formatted text report of the serotyping result."""
     lines = [
@@ -93,7 +112,7 @@ def summarise_result(result: SerotypingResult) -> str:
     extra_genes = []
 
     for i in range(len(result.gene_hits)):
-        name = result.gene_hits.gene_ids[i]
+        name = result.gene_hits.gene_ids[i].decode("utf-8")
         identity = result.protein_identities[i]
         coverage = result.gene_hits.coverages[i]
 
@@ -132,7 +151,7 @@ def summarise_result(result: SerotypingResult) -> str:
 
     lines.append("\n### Locus Coordinates")
     for i in range(len(result.locus_pieces)):
-        ctg = result.locus_seqs.ids[i]
+        ctg = result.locus_seqs.ids[i].decode("utf-8")
         s = result.locus_pieces.starts[i]
         e = result.locus_pieces.ends[i]
         strand = "+" if result.locus_pieces.strands[i] > 0 else "-"
@@ -242,7 +261,7 @@ async def get_target_serotyping_result(
 @router.get("/species", response_class=KaptiveORJSONResponse)
 async def get_species() -> list[str]:
     """Returns a list of all installed species."""
-    return list(AppState.databases.keys())
+    return sorted(AppState.databases.keys())
 
 
 @router.get("/databases/{species}", response_class=KaptiveORJSONResponse)
@@ -266,7 +285,7 @@ async def get_databases(species: str) -> list[dict[str, Any]]:
                 "loci_count": len(db.loci),
                 "genes_count": len(db.genes),
                 "contact": meta.contact,
-                "loci_names": list(db.loci.ids),
+                "loci_names": np.strings.decode(db.loci.ids, "utf-8").tolist(),
             }
         )
 
@@ -458,29 +477,8 @@ async def submit_serotyping_job(
     # Create run record
     run = await repo.create_run(current_user.id, species, len(files), run_name)
 
-    import asyncio
-    from typing import Any
-
-    from kaptive.core.genome import GenomeAssembly
-
-    def _parse(u_file: Any, fname: str, original_fname: str) -> GenomeAssembly:  # noqa: ANN401
-        import bz2
-        import gzip
-        import lzma
-
-        file_obj = u_file.file
-        if original_fname.endswith(".gz"):
-            file_obj = gzip.GzipFile(fileobj=u_file.file, mode="rb")
-        elif original_fname.endswith(".bz2"):
-            file_obj = bz2.BZ2File(u_file.file, mode="rb")
-        elif original_fname.endswith(".xz"):
-            file_obj = lzma.LZMAFile(u_file.file, mode="rb")
-
-        # Parse directly from the binary stream, bypassing temporary file writes
-        return GenomeAssembly.from_stream(cast(IO[bytes], file_obj), id_=fname)
-
-    async def _parse_async(u_file: Any, fname: str, original_fname: str) -> GenomeAssembly:  # noqa: ANN401
-        return await asyncio.to_thread(_parse, u_file, fname, original_fname)
+    async def _parse_async(u_file: UploadFile, fname: str, original_fname: str) -> GenomeAssembly:
+        return await asyncio.to_thread(parse_genome_upload, u_file, fname, original_fname)
 
     parse_tasks = []
     seen_filenames = set()

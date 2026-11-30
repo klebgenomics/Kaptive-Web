@@ -16,7 +16,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_fastapi_instrumentator import Instrumentator
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -84,9 +83,6 @@ app = FastAPI(
     ],
     routes=[],
 )
-
-# Initialize Prometheus Metrics
-Instrumentator().instrument(app).expose(app)
 
 
 @app.exception_handler(RequestValidationError)

@@ -49,6 +49,10 @@ coverage.xml
 *.py.cover
 .hypothesis/
 .pytest_cache/
+.testmondata
+.testmondata-*
+playwright-report/
+test-results/
 cover/
 
 # Translations
@@ -98,7 +102,7 @@ ipython_config.py
 #   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
 #   This is especially recommended for binary packages to ensure reproducibility, and is more
 #   commonly ignored for libraries.
-uv.lock
+#uv.lock
 
 # poetry
 #   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
@@ -215,5 +219,4 @@ __marimo__/
 # Antigravity
 .agents/
 SKILLS.md
-.karva_cache/
 kaptive_web.db

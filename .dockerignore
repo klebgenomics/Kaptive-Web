@@ -1,0 +1,26 @@
+# Ignore virtual environments
+.venv/
+venv/
+env/
+
+# Ignore caches, local DBs, and build artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.testmondata*
+.coverage*
+test-results/
+playwright-report/
+dist/
+build/
+kaptive_web.db*
+.env
+
+# Ignore IDE files
+.idea/
+.vscode/
+
+# Keep .git/ so hatch-vcs can extract the package version!
+!.git/

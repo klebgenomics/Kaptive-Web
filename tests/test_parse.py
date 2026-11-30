@@ -1,32 +1,36 @@
-"""Parser test module."""
+"""Tests for compressed and uncompressed FASTA upload stream parsing."""
 
+from __future__ import annotations
+
+import bz2
 import gzip
 import io
-from typing import IO, cast
+import lzma
+from collections.abc import Callable
 
+import pytest
 from fastapi import UploadFile
-from kaptive.core.genome import GenomeAssembly
 
-compressed_data = gzip.compress(b">seq1\nATGC\n")
-upload_file = UploadFile(filename="test.fasta.gz", file=io.BytesIO(compressed_data))
+from kaptive_web.api.routes.serotype import parse_genome_upload
 
 
-def _parse(u_file: UploadFile, fname: str) -> GenomeAssembly:
-    """Parse genome from upload file."""
-    import bz2
-    import gzip
-    import lzma
+@pytest.mark.parametrize(
+    ("suffix", "compressor"),
+    [
+        ("", lambda b: b),
+        (".gz", gzip.compress),
+        (".bz2", bz2.compress),
+        (".xz", lzma.compress),
+    ],
+)
+def test_parse_fasta_streams(suffix: str, compressor: Callable[[bytes], bytes]) -> None:
+    """Ensure raw and compressed FASTA uploads decode identically into GenomeAssembly."""
+    raw_fasta = b">contig_alpha\nATGCGTACGATCGATCGATCGATC\n>contig_beta\nGGCCAATTGGCCAATT\n"
+    payload = compressor(raw_fasta)
+    filename = f"sample_01.fasta{suffix}"
+    upload = UploadFile(filename=filename, file=io.BytesIO(payload))
 
-    file_obj = u_file.file
-    if fname.endswith(".gz"):
-        file_obj = gzip.GzipFile(fileobj=u_file.file, mode="rb")
-    elif fname.endswith(".bz2"):
-        file_obj = bz2.BZ2File(u_file.file, mode="rb")
-    elif fname.endswith(".xz"):
-        file_obj = lzma.LZMAFile(u_file.file, mode="rb")
-
-    return GenomeAssembly.from_stream(cast(IO[bytes], file_obj), id_=fname)
-
-
-asm = _parse(upload_file, "test.fasta.gz")
-print(asm.id, len(asm.contigs.seqs))
+    asm = parse_genome_upload(upload, "sample_01", filename)
+    assert asm.id == "sample_01"
+    assert len(asm.contigs) == 2
+    assert list(asm.contigs.ids) == [b"contig_alpha", b"contig_beta"]

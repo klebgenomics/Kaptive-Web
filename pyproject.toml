@@ -5,7 +5,7 @@ readme = { file = "README.md", content-type = "text/markdown" }
 authors = [{ name = "Tom Stanton", email = "tomdstanton@gmail.com" }]
 dynamic = ["version"]
 keywords = ["bioinformatics", "microbiology", "genomics", "serotyping"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { file = "LICENSE" }
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -16,7 +16,6 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -27,18 +26,43 @@ classifiers = [
 
 dependencies = [
     "kaptive[plot,json]>=3.3.1",
-    "fastapi[standard]",
+    "fastapi",
+    "python-multipart",
     "uvicorn[standard]",
     "aiosqlite>=0.22.1",
     "pydantic-settings>=2.14.2",
     "authlib>=1.7.2",
     "httpx2>=2.5.0",
     "itsdangerous>=2.2.0",
-    "prometheus-fastapi-instrumentator>=8.0.2",
     "structlog>=26.1.0",
-    "opentelemetry-api>=1.43.0",
-    "opentelemetry-sdk>=1.43.0",
-    "opentelemetry-instrumentation-fastapi>=0.64b0",
+]
+
+[tool.uv.sources]
+kaptive = { path = "../Kaptive", editable = true }
+rammappy = { path = "../rammappy", editable = true }
+
+[dependency-groups]
+test = [
+    "httpx",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-playwright",
+    "pytest-testmon",
+    "pytest-xdist",
+    "pytest-cov",
+    "hypothesis",
+]
+typing = [
+    "ty",
+]
+lint = [
+    "ruff",
+    "prek",
+]
+dev = [
+    { include-group = "test" },
+    { include-group = "typing" },
+    { include-group = "lint" },
 ]
 
 [project.urls]
@@ -62,26 +86,49 @@ source = "vcs"
 version-file = "src/kaptive_web/_version.py"
 
 [tool.hatch.build.targets.wheel]
-# This is the crucial part: it tells the builder to include your HTML/JS files
+# Include frontend HTML/CSS/JS assets in the wheel
 packages = ["src/kaptive_web"]
 include = ["src/kaptive_web/frontend/**/*"]
 
 [tool.ruff]
 line-length = 120
-exclude = [".agents", ".git", ".venv", "__pycache__", "src/kaptive_web/_version.py"]
-target-version = "py311"
+src = ["src"]
+include = ["src/**/*.py", "src/**/*.pyi", "tests/**/*.py"]
+exclude = ["src/kaptive_web/_version.py"]
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "D"]
 extend-select = ["ANN", "PYI"]
+ignore = ["UP040", "UP047"]
 preview = true
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src"]
+exclude = ["src/kaptive_web/_version.py"]
+
 [tool.ty.rules]
 missing-type-argument = "error"
 possibly-unresolved-reference = "warn"
 
-[tool.karva.profile.default.coverage]
-branch = true
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+norecursedirs = [".venv", "dist", "build", ".github", ".git", ".ruff_cache", ".hypothesis", "test-results", "playwright-report"]
+addopts = "-q --tb=short --show-capture=no -n auto --dist loadgroup"
+markers = [
+    "e2e: browser end-to-end tests powered by pytest-playwright",
+]

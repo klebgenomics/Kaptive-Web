@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:8000", "http://127.0.0.1:8000"]
 
     # Concurrency
-    max_pipeline_workers: int = 2  # Max number of threads per Serotyper instance
+    max_pipeline_workers: int = 4  # Max concurrent Serotyper worker threads across runs
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

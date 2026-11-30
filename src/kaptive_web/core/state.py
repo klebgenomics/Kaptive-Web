@@ -4,6 +4,8 @@ import structlog
 from kaptive.db import Database, DatabaseManager
 from kaptive.serotyping import Serotyper
 
+from kaptive_web.core.config import settings
+
 # Globals --------------------------------------------------------------------------------------------------------------
 logger = structlog.get_logger(__name__)
 
@@ -27,7 +29,7 @@ class AppState:
 
         for kwd in installed_kwds:
             try:
-                db = DatabaseManager.load(kwd)
+                db = DatabaseManager.get(kwd)
                 organism = db.metadata.organism
                 # Initialize organism dictionaries if they don't exist
                 if organism not in cls.databases:
@@ -35,7 +37,7 @@ class AppState:
                     cls.serotypers[organism] = {}
                 # Cache the database and its initialized Serotyper instance
                 cls.databases[organism][kwd] = db
-                cls.serotypers[organism][kwd] = Serotyper(db)
+                cls.serotypers[organism][kwd] = Serotyper(db, threads=max(1, settings.max_pipeline_workers))
                 logger.info(f"Initialized Serotyper for {organism}: {kwd}")
 
             except Exception as e:

@@ -1,23 +1,51 @@
-"""Concurrency test module."""
+"""Concurrency tests for thread-safe rammappy alignment and batch pipeline execution."""
+
+from __future__ import annotations
 
 import asyncio
+import io
 
+from kaptive.core.genome import GenomeAssembly
+from orjson import loads
 from rammappy import Aligner, Index
 
-idx = Index.build([(b"target1", b"ATGCGTACGATCGATC" * 10)])
-aligner = Aligner(idx)
+from kaptive_web.db.repository import Repository
+from kaptive_web.services.pipeline import process_genomes
+from tests.conftest import TEST_DB_KEY, TEST_SPECIES, IsolatedEnv
 
 
-async def worker(i: int) -> None:
-    """Worker function."""
-    res = await asyncio.to_thread(aligner.map, b"query", b"ATGCGTACGATCGATC" * 10)
-    res = list(res)
-    print(f"Worker {i} got {len(res)} results")
+async def test_rammappy_thread_concurrency() -> None:
+    """Verify rammappy Aligner maps concurrently across asyncio worker threads."""
+    seq = b"ATGCGTACGATCGATC" * 16
+    idx = Index.build([(b"target1", seq)])
+    aligner = Aligner(idx, threads=1)
+
+    async def _worker(worker_id: int) -> tuple[int, int]:
+        hits = list(await asyncio.to_thread(aligner.map, f"query_{worker_id}".encode(), seq))
+        return worker_id, len(hits)
+
+    results = await asyncio.gather(*(_worker(i) for i in range(8)))
+    assert len(results) == 8
+    assert all(hit_count >= 1 for _, hit_count in results)
 
 
-async def main() -> None:
-    """Main execution function."""
-    await asyncio.gather(*(worker(i) for i in range(10)))
+async def test_process_genomes_batch_concurrency(isolated_env: IsolatedEnv) -> None:
+    """Verify concurrent batch serotyping completes cleanly without Numba workqueue race conditions."""
+    repo = Repository(str(isolated_env.db_path))
+    run = await repo.create_run(isolated_env.user_id, TEST_SPECIES, total_genomes=6, name="concurrent_batch")
 
+    assemblies = [
+        GenomeAssembly.from_stream(io.BytesIO(isolated_env.sample_fasta), id_=f"sample_{idx:02d}") for idx in range(6)
+    ]
+    await process_genomes(run.id, TEST_SPECIES, assemblies)
 
-asyncio.run(main())
+    updated_run = await repo.get_run(run.id)
+    assert updated_run is not None
+    assert updated_run.status == "COMPLETED"
+
+    saved = await repo.get_run_results(run.id)
+    assert len(saved) == 6
+    for row in saved:
+        parsed = loads(row.results_json)
+        assert parsed[TEST_DB_KEY]["best_locus_name"] == "KL1"
+        assert parsed[TEST_DB_KEY]["phenotype"] == "K1"

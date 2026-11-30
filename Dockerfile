@@ -1,22 +1,35 @@
-FROM python:3.11-slim
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    git \
-    && rm -rf /var/lib/apt/lists/*
-
+# Set working directory
 WORKDIR /app
 
-# Copy the app source
-COPY . /app/
+# Enable Python bytecode compilation for faster startup
+ENV UV_COMPILE_BYTECODE=1
+
+# Copy from the cache instead of linking since it's a mounted volume
+ENV UV_LINK_MODE=copy
+
+# Copy the dependency manifests
+COPY pyproject.toml uv.lock ./
+
+# Install dependencies (without the project itself) to cache the layer
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+
+# Copy the rest of the project source
+COPY src ./src
+COPY README.md LICENSE ./
 
 # Accept the version explicitly to avoid needing git installed in the slim container
 ARG SETUPTOOLS_SCM_PRETEND_VERSION
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION}
 
-# Install the app (uses pip to install pyproject.toml dependencies)
-RUN pip install --no-cache-dir .
+# Install the project
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev
+
+# Add the virtual environment to the PATH so 'kaptive-web', 'kaptive', and 'uvicorn' are available globally
+ENV PATH="/app/.venv/bin:$PATH"
 
 # Expose the standard FastAPI port
 EXPOSE 8000
