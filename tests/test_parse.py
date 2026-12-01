@@ -31,6 +31,6 @@ def test_parse_fasta_streams(suffix: str, compressor: Callable[[bytes], bytes]) 
     upload = UploadFile(filename=filename, file=io.BytesIO(payload))
 
     asm = parse_genome_upload(upload, "sample_01", filename)
-    assert asm.id == "sample_01"
+    assert asm.id == b"sample_01"
     assert len(asm.contigs) == 2
     assert list(asm.contigs.ids) == [b"contig_alpha", b"contig_beta"]

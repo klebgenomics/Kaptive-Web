@@ -2,12 +2,14 @@
 
 import asyncio
 import dataclasses
+import pickle
 from datetime import UTC, datetime
 from weakref import WeakKeyDictionary
 
 import structlog
 from kaptive.core.genome import GenomeAssembly
-from orjson import OPT_SERIALIZE_NUMPY, dumps
+from kaptive.serotyping import SerotypingResult
+from orjson import dumps
 
 from kaptive_web.core.config import settings
 from kaptive_web.core.state import AppState
@@ -42,24 +44,34 @@ async def process_genomes(run_id: str, species: str, genomes: list[GenomeAssembl
         # Get the pipeline for the requested species
         pipeline_dict = AppState.get_serotypers(species)
         lock = get_pipeline_lock()
+        prefix_bytes = f"{run_id}_".encode()
 
         async def _process_single_genome(genome: GenomeAssembly) -> None:
             try:
                 # Remove the temporary UUID prefix from the genome ID if it exists
-                if genome.id.startswith(f"{run_id}_"):
-                    genome = dataclasses.replace(genome, id=genome.id[len(run_id) + 1 :])
+                if genome.id.startswith(prefix_bytes):
+                    genome = dataclasses.replace(genome, id=genome.id[len(prefix_bytes) :])
 
-                genome_results = {}
+                genome_id_str = genome.id.decode("utf-8")
+                genome_results: dict[str, SerotypingResult] = {}
+                summary_payload: dict[str, dict[str, str | bool]] = {}
+
                 for kwd, serotyper in pipeline_dict.items():
                     async with lock:
                         if result := await asyncio.to_thread(serotyper, genome):
-                            genome_results[kwd] = result.to_dict()
+                            genome_results[kwd] = result
+                            summary_payload[kwd] = {
+                                "best_locus_name": result.best_locus_name.decode("utf-8"),
+                                "phenotype": result.phenotype.decode("utf-8"),
+                                "typeable": result.typeable,
+                            }
 
-                result_json = dumps(genome_results, option=OPT_SERIALIZE_NUMPY)
+                summary_json = dumps(summary_payload)
+                results_blob = pickle.dumps(genome_results, protocol=5)
                 completed_at = datetime.now(UTC).isoformat()
-                await repo.add_run_result(run_id, genome.id, result_json, completed_at)
+                await repo.add_run_result(run_id, genome_id_str, summary_json, results_blob, completed_at)
             except Exception as e:
-                logger.exception(f"Failed to process genome {genome.id}: {e}")
+                logger.exception(f"Failed to process genome {genome.id!r}: {e}")
 
         await asyncio.gather(*[_process_single_genome(g) for g in genomes])
 

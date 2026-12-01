@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import pickle
 
 from kaptive.core.genome import GenomeAssembly
 from orjson import loads
@@ -43,9 +44,13 @@ async def test_process_genomes_batch_concurrency(isolated_env: IsolatedEnv) -> N
     assert updated_run is not None
     assert updated_run.status == "COMPLETED"
 
-    saved = await repo.get_run_results(run.id)
+    saved = await repo.get_run_summaries(run.id)
     assert len(saved) == 6
     for row in saved:
-        parsed = loads(row.results_json)
-        assert parsed[TEST_DB_KEY]["best_locus_name"] == "KL1"
-        assert parsed[TEST_DB_KEY]["phenotype"] == "K1"
+        parsed = loads(row.summary_json)
+        assert parsed[TEST_DB_KEY] == {"best_locus_name": "KL1", "phenotype": "K1", "typeable": True}
+        blob = await repo.get_genome_result_blob(run.id, row.genome_id)
+        assert blob is not None
+        unpickled = pickle.loads(blob)
+        assert unpickled[TEST_DB_KEY].best_locus_name == b"KL1"
+        assert unpickled[TEST_DB_KEY].phenotype == b"K1"
