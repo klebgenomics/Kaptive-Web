@@ -6,8 +6,13 @@ import gzip
 import lzma
 import pickle
 import re
+import shutil
+import tempfile
+import time
 import uuid
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import IO, Any, cast
 
 import numpy as np
@@ -25,15 +30,20 @@ from kaptive_web.api.routes.auth import get_current_user, get_repository
 from kaptive_web.core.responses import KaptiveORJSONResponse
 from kaptive_web.core.state import AppState
 from kaptive_web.db.repository import Repository, User
-from kaptive_web.services.pipeline import process_genomes
+from kaptive_web.services.pipeline import BufferedGenome, PipelineItem, SpooledGenome, process_genomes
 
 # Globals --------------------------------------------------------------------------------------------------------------
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/serotype", tags=["serotyping"])
 
-# Global memory cache for ephemeral locus comparison tasks
-comparison_tasks: dict[str, dict[str, Any]] = {}
+MAX_COMPARISON_TASKS = 32
+COMPARISON_TTL_SECONDS = 600.0
+MAX_CONCURRENT_SPOOLS = 16
+MAX_IN_MEMORY_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MB fast-path before spilling uploads to disk
+
+# Bounded LRU + TTL cache for ephemeral locus comparison tasks
+comparison_tasks: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
 # Models ---------------------------------------------------------------------------------------------------------------
@@ -55,17 +65,40 @@ class CompareRequest(BaseModel):
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
+def _evict_stale_comparison_tasks(now: float | None = None, *, reserve_slot: bool = False) -> None:
+    """Evict expired (>TTL) and overflow comparison tasks so `result_bytes` never accumulate."""
+    ts = time.monotonic() if now is None else now
+    expired = [tid for tid, entry in comparison_tasks.items() if ts - entry["created_at"] > COMPARISON_TTL_SECONDS]
+    for tid in expired:
+        comparison_tasks.pop(tid, None)
+
+    limit = MAX_COMPARISON_TASKS - 1 if reserve_slot else MAX_COMPARISON_TASKS
+    while len(comparison_tasks) > max(0, limit):
+        comparison_tasks.popitem(last=False)
+
+
 def parse_genome_upload(u_file: UploadFile, genome_id: str, original_fname: str) -> GenomeAssembly:
     """Parse a raw or compressed (.gz, .bz2, .xz) UploadFile stream into a GenomeAssembly."""
+    lower_name = original_fname.lower()
     stream: IO[bytes] = u_file.file
-    if original_fname.endswith(".gz"):
+    if lower_name.endswith(".gz"):
         stream = cast(IO[bytes], gzip.GzipFile(fileobj=u_file.file, mode="rb"))
-    elif original_fname.endswith(".bz2"):
+    elif lower_name.endswith(".bz2"):
         stream = cast(IO[bytes], bz2.BZ2File(u_file.file, mode="rb"))
-    elif original_fname.endswith(".xz"):
+    elif lower_name.endswith(".xz"):
         stream = cast(IO[bytes], lzma.LZMAFile(u_file.file, mode="rb"))
 
     return GenomeAssembly.from_stream(stream, id_=genome_id.encode("utf-8"))
+
+
+def _spool_upload_to_disk(u_file: UploadFile, dest_path: Path, prefix: bytes = b"") -> None:
+    """Stream raw uploaded bytes onto disk without decompressing into RAM."""
+    with dest_path.open("wb") as dst_fh:
+        if prefix:
+            dst_fh.write(prefix)
+        else:
+            u_file.file.seek(0)
+        shutil.copyfileobj(u_file.file, dst_fh, length=1024 * 1024)
 
 
 def summarise_result(result: SerotypingResult) -> str:
@@ -183,7 +216,9 @@ async def run_locus_comparison_task(
             if database_key in parsed:
                 serotyping_results.append(parsed[database_key])
 
-        comparison_tasks[task_id]["progress"] = 25.0
+        if (task := comparison_tasks.get(task_id)) is None:
+            return
+        task["progress"] = 25.0
 
         locus_inputs = [res.to_locus_data() for res in serotyping_results]
 
@@ -198,28 +233,40 @@ async def run_locus_comparison_task(
                     pass
 
         if len(locus_inputs) < 2:
-            comparison_tasks[task_id]["status"] = "failed"
-            comparison_tasks[task_id]["error"] = "Not enough valid results found for comparison."
+            if (task := comparison_tasks.get(task_id)) is not None:
+                task["status"] = "failed"
+                task["error"] = "Not enough valid results found for comparison."
             return
 
-        comparison_tasks[task_id]["progress"] = 50.0
+        if (task := comparison_tasks.get(task_id)) is None:
+            return
+        task["progress"] = 50.0
 
         comparator = LocusComparator()
-        comparisons = comparator(locus_inputs)
+        comparisons = await asyncio.to_thread(comparator, locus_inputs)
 
-        comparison_tasks[task_id]["progress"] = 75.0
+        if (task := comparison_tasks.get(task_id)) is None:
+            return
+        task["progress"] = 75.0
 
         plotter = LocusComparisonPlotter()
-        fig = plotter(comparisons=comparisons, dark_mode=dark_mode, show_all_links=show_all_links)
+        fig = await asyncio.to_thread(
+            plotter,
+            comparisons=comparisons,
+            dark_mode=dark_mode,
+            show_all_links=show_all_links,
+        )
         fig_bytes = dumps(fig.to_plotly_json(), option=OPT_SERIALIZE_NUMPY)
 
-        comparison_tasks[task_id]["progress"] = 100.0
-        comparison_tasks[task_id]["status"] = "completed"
-        comparison_tasks[task_id]["result_bytes"] = fig_bytes
+        if (task := comparison_tasks.get(task_id)) is not None:
+            task["progress"] = 100.0
+            task["status"] = "completed"
+            task["result_bytes"] = fig_bytes
 
     except Exception as e:
-        comparison_tasks[task_id]["status"] = "failed"
-        comparison_tasks[task_id]["error"] = str(e)
+        if (task := comparison_tasks.get(task_id)) is not None:
+            task["status"] = "failed"
+            task["error"] = str(e)
 
 
 async def get_target_serotyping_result(
@@ -259,32 +306,14 @@ async def get_species() -> list[str]:
     return sorted(AppState.databases.keys())
 
 
-@router.get("/databases/{species}", response_class=KaptiveORJSONResponse)
-async def get_databases(species: str) -> list[dict[str, Any]]:
-    """Fetches metadata for all loaded databases for a species."""
-    if species not in AppState.databases:
+@router.get("/databases/{species}")
+async def get_databases(species: str) -> Response:
+    """Returns pre-serialized JSON metadata for all loaded databases of a species."""
+    try:
+        payload = AppState.get_databases_json(species)
+    except KeyError:
         raise HTTPException(status_code=400, detail=f"Species '{species}' is not supported or initialized.")
-
-    db_info = []
-    for key, db in AppState.databases[species].items():
-        meta = db.metadata
-        db_info.append(
-            {
-                "key": key,
-                "name": meta.name,
-                "version": meta.version,
-                "organism": meta.organism,
-                "doi": meta.doi,
-                "antigen": meta.antigen,
-                "pathway": meta.pathway,
-                "loci_count": len(db.loci),
-                "genes_count": len(db.genes),
-                "contact": meta.contact,
-                "loci_names": np.strings.decode(db.loci.ids, "utf-8").tolist(),
-            }
-        )
-
-    return db_info
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/runs", response_class=KaptiveORJSONResponse)
@@ -293,8 +322,7 @@ async def list_runs(
     repo: Repository = Depends(get_repository),
 ) -> list[Any]:
     """Lists all past serotyping runs for the current user."""
-    runs = await repo.get_runs_for_user(current_user.id)
-    return runs
+    return await repo.get_runs_for_user(current_user.id)
 
 
 @router.get("/runs/{run_id}", response_class=KaptiveORJSONResponse)
@@ -344,32 +372,14 @@ async def get_run_results(
     )
 
 
-@router.get("/results", response_class=KaptiveORJSONResponse)
+@router.get("/results")
 async def get_all_results(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> Response:
-    """Fetches a flattened, time-sorted list of lightweight genome summaries for the current user."""
-    summaries = await repo.get_all_summaries_for_user(current_user.id)
-    runs = await repo.get_runs_for_user(current_user.id)
-    run_species_map = {run.id: run.species for run in runs}
-    run_name_map = {run.id: run.name for run in runs}
-
-    json_parts = []
-    for res in summaries:
-        meta = {
-            "genome_id": res.genome_id,
-            "completed_at": res.completed_at,
-            "run_id": res.run_id,
-            "run_name": run_name_map.get(res.run_id) or res.run_id,
-            "species": run_species_map.get(res.run_id, "Unknown"),
-        }
-        meta_bytes = dumps(meta)
-        row_bytes = b'%b, "databases": %b}' % (meta_bytes[:-1], res.summary_json)
-        json_parts.append(row_bytes)
-
-    final_json = b"[%b]" % b",".join(json_parts)
-    return Response(content=final_json, media_type="application/json")
+    """Fetches a flattened, time-sorted list of lightweight genome summaries in a single SQL JOIN."""
+    payload = await repo.get_all_results_json_for_user(current_user.id)
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/plot/{run_id}/{genome_id}/{database_key}")
@@ -404,8 +414,13 @@ async def start_comparison(
     if not run or run.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized or run not found.")
 
+    now = time.monotonic()
+    _evict_stale_comparison_tasks(now, reserve_slot=True)
+
     task_id = str(uuid.uuid4())
     comparison_tasks[task_id] = {
+        "user_id": current_user.id,
+        "created_at": now,
         "status": "running",
         "progress": 0.0,
         "result_bytes": None,
@@ -428,16 +443,30 @@ async def start_comparison(
 
 
 @router.get("/compare/{task_id}")
-async def get_comparison_status(task_id: str) -> Response:
-    """Gets the status of a comparison task, splicing pre-serialized Plotly bytes on completion."""
-    if task_id not in comparison_tasks:
+async def get_comparison_status(
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    """Gets the status of a comparison task, popping terminal payloads on delivery."""
+    _evict_stale_comparison_tasks()
+
+    task = comparison_tasks.get(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    task = comparison_tasks[task_id]
-    if task["status"] == "completed" and task.get("result_bytes") is not None:
+    if task.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to view this comparison task.")
+
+    status = task["status"]
+    if status == "completed" and task.get("result_bytes") is not None:
+        comparison_tasks.pop(task_id, None)
         payload = b'{"status":"completed","progress":100.0,"result":%b,"error":null}' % task["result_bytes"]
         return Response(content=payload, media_type="application/json")
+
+    if status == "failed":
+        comparison_tasks.pop(task_id, None)
+
     meta = {
-        "status": task["status"],
+        "status": status,
         "progress": task["progress"],
         "result": None,
         "error": task["error"],
@@ -456,7 +485,7 @@ async def submit_serotyping_job(
 ) -> dict[str, Any]:
     """Submits a batch of genome FASTA files for in silico serotyping.
 
-    Saves files temporarily, creates a Run record, and launches a background task.
+    Spools raw uploaded files onto disk, creates a Run record, and launches a bounded-RAM background task.
     """
     try:
         AppState.get_serotypers(species)
@@ -473,33 +502,94 @@ async def submit_serotyping_job(
         raise HTTPException(status_code=400, detail="Maximum 1000 files allowed per run.")
 
     run = await repo.create_run(current_user.id, species, len(files), run_name)
+    spool_dir: Path | None = None
+    spool_sem = asyncio.Semaphore(MAX_CONCURRENT_SPOOLS)
+    in_memory_bytes = 0
 
-    async def _parse_async(u_file: UploadFile, fname: str, original_fname: str) -> GenomeAssembly:
-        return await asyncio.to_thread(parse_genome_upload, u_file, fname, original_fname)
+    def _ensure_spool_dir() -> Path:
+        nonlocal spool_dir
+        if spool_dir is None:
+            spool_dir = Path(tempfile.mkdtemp(prefix=f"kaptive_run_{run.id}_"))
+        return spool_dir
 
-    parse_tasks = []
-    seen_filenames = set()
-    for upload_file in files:
-        raw_filename = upload_file.filename or "unknown.fasta"
-        filename = re.sub(r"[^\w.-]", "_", raw_filename)
+    async def _spool_one(u_file: UploadFile, dest_path: Path, prefix: bytes = b"") -> None:
+        async with spool_sem:
+            await asyncio.to_thread(_spool_upload_to_disk, u_file, dest_path, prefix)
 
-        if m := GenomeAssembly._SEQUENCE_FILE_REGEX.search(filename):
-            filename = filename[: m.start()]
+    queued_items: list[PipelineItem] = []
+    spool_tasks = []
+    seen_filenames: set[str] = set()
 
-        if not filename or filename.strip("._-") == "":
-            filename = f"genome_{uuid.uuid4().hex[:8]}"
+    try:
+        for idx, upload_file in enumerate(files):
+            raw_filename = upload_file.filename or "unknown.fasta"
+            filename = re.sub(r"[^\w.-]", "_", raw_filename)
 
-        original_base = filename
-        counter = 1
-        while filename in seen_filenames:
-            filename = f"{original_base}_{counter}"
-            counter += 1
-        seen_filenames.add(filename)
+            if m := GenomeAssembly._SEQUENCE_FILE_REGEX.search(filename):
+                filename = filename[: m.start()]
 
-        parse_tasks.append(_parse_async(upload_file, filename, raw_filename))
+            if not filename or filename.strip("._-") == "":
+                filename = f"genome_{uuid.uuid4().hex[:8]}"
 
-    genomes = await asyncio.gather(*parse_tasks)
-    background_tasks.add_task(process_genomes, run.id, species, genomes)
+            original_base = filename
+            counter = 1
+            while filename in seen_filenames:
+                filename = f"{original_base}_{counter}"
+                counter += 1
+            seen_filenames.add(filename)
+
+            known_size = upload_file.size
+            if known_size is not None and in_memory_bytes + known_size <= MAX_IN_MEMORY_UPLOAD_BYTES:
+                payload = await upload_file.read()
+                in_memory_bytes += len(payload)
+                queued_items.append(
+                    BufferedGenome(
+                        genome_id=filename,
+                        raw_filename=raw_filename,
+                        payload=payload,
+                    )
+                )
+            elif known_size is None and in_memory_bytes < MAX_IN_MEMORY_UPLOAD_BYTES:
+                remaining = MAX_IN_MEMORY_UPLOAD_BYTES - in_memory_bytes
+                probe = await upload_file.read(remaining + 1)
+                if len(probe) <= remaining:
+                    in_memory_bytes += len(probe)
+                    queued_items.append(
+                        BufferedGenome(
+                            genome_id=filename,
+                            raw_filename=raw_filename,
+                            payload=probe,
+                        )
+                    )
+                else:
+                    spool_path = _ensure_spool_dir() / f"{idx:04d}.bin"
+                    queued_items.append(
+                        SpooledGenome(
+                            genome_id=filename,
+                            raw_filename=raw_filename,
+                            spool_path=spool_path,
+                        )
+                    )
+                    spool_tasks.append(_spool_one(upload_file, spool_path, prefix=probe))
+            else:
+                spool_path = _ensure_spool_dir() / f"{idx:04d}.bin"
+                queued_items.append(
+                    SpooledGenome(
+                        genome_id=filename,
+                        raw_filename=raw_filename,
+                        spool_path=spool_path,
+                    )
+                )
+                spool_tasks.append(_spool_one(upload_file, spool_path))
+
+        if spool_tasks:
+            await asyncio.gather(*spool_tasks)
+    except Exception:
+        if spool_dir is not None:
+            shutil.rmtree(spool_dir, ignore_errors=True)
+        raise
+
+    background_tasks.add_task(process_genomes, run.id, species, queued_items, spool_dir)
 
     return {
         "message": "Job submitted successfully.",
@@ -515,11 +605,11 @@ async def download_jsonl(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a JSONL download for selected genomes."""
-    blobs = await repo.get_result_blobs_for_user(current_user.id, request.genome_ids or None)
+    """Streams a JSONL download for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    def iter_jsonl() -> Iterator[bytes]:
-        for blob in blobs:
+    async def iter_jsonl() -> AsyncIterator[bytes]:
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
             parsed: dict[str, SerotypingResult] = pickle.loads(blob)
             for res_obj in parsed.values():
                 yield dumps(res_obj.to_dict(), option=OPT_APPEND_NEWLINE | OPT_SERIALIZE_NUMPY)
@@ -537,12 +627,12 @@ async def download_tsv(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a combined TSV report for selected genomes."""
-    blobs = await repo.get_result_blobs_for_user(current_user.id, request.genome_ids or None)
+    """Streams a combined TSV report for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    def iter_tsv() -> Iterator[bytes]:
+    async def iter_tsv() -> AsyncIterator[bytes]:
         yield KaptiveRow.header()
-        for blob in blobs:
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
             parsed: dict[str, SerotypingResult] = pickle.loads(blob)
             for res_obj in parsed.values():
                 yield bytes(KaptiveRow.from_result(res_obj))
@@ -560,18 +650,18 @@ async def download_pha4ge(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a combined PHA4GE TSV report for selected genomes."""
-    blobs = await repo.get_result_blobs_for_user(current_user.id, request.genome_ids or None)
+    """Streams a combined PHA4GE TSV report for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    def iter_tsv() -> Iterator[bytes]:
+    async def iter_pha4ge() -> AsyncIterator[bytes]:
         yield Pha4geRow.header()
-        for blob in blobs:
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
             parsed: dict[str, SerotypingResult] = pickle.loads(blob)
             for res_obj in parsed.values():
                 yield bytes(Pha4geRow.from_result(res_obj))
 
     return StreamingResponse(
-        content=iter_tsv(),
+        content=iter_pha4ge(),
         media_type="text/tab-separated-values",
         headers={"Content-Disposition": 'attachment; filename="kaptive_results.pha4ge"'},
     )

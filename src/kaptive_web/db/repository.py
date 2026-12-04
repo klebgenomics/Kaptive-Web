@@ -1,11 +1,13 @@
 """Database repository module."""
 
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import aiosqlite
 import structlog
+from orjson import dumps
 
 # Globals --------------------------------------------------------------------------------------------------------------
 logger = structlog.get_logger(__name__)
@@ -259,6 +261,8 @@ class Repository:
         summary_json: bytes,
         results_blob: bytes,
         completed_at: str,
+        *,
+        commit: bool = True,
     ) -> None:
         """Insert or replace lightweight summary JSON and pickled `SerotypingResult` BLOB for a genome."""
         await self.db.execute(
@@ -268,6 +272,11 @@ class Repository:
             """,
             (run_id, genome_id, summary_json, results_blob, completed_at),
         )
+        if commit:
+            await self.db.commit()
+
+    async def commit(self) -> None:
+        """Flush any batched pending SQLite writes."""
         await self.db.commit()
 
     async def get_run_summaries(self, run_id: str) -> list[RunSummary]:
@@ -294,6 +303,38 @@ class Repository:
             rows = await cursor.fetchall()
             return [self._map_summary(row) for row in rows]
 
+    async def get_all_results_json_for_user(self, user_id: str) -> bytes:
+        """Assemble the `/serotype/results` JSON array in a single SQL JOIN without intermediate dataclasses."""
+        query = """
+            SELECT rr.genome_id, rr.completed_at, rr.run_id, COALESCE(r.name, rr.run_id), r.species, rr.summary_json
+            FROM run_results rr
+            JOIN runs r ON rr.run_id = r.id
+            WHERE r.user_id = ?
+            ORDER BY rr.completed_at DESC
+        """
+        run_suffix_cache: dict[str, bytes] = {}
+        json_parts: list[bytes] = []
+
+        async with self.db.execute(query, (user_id,)) as cursor:
+            cursor.row_factory = None
+            async for row in cursor:
+                genome_id, completed_at, run_id, run_name, species, summary_json = row
+                suffix = run_suffix_cache.get(run_id)
+                if suffix is None:
+                    suffix = b',"run_id":%b,"run_name":%b,"species":%b,"databases":' % (
+                        dumps(run_id),
+                        dumps(run_name),
+                        dumps(species),
+                    )
+                    run_suffix_cache[run_id] = suffix
+                summary_bytes = self._to_bytes(summary_json)
+                json_parts.append(
+                    b'{"genome_id":%b,"completed_at":%b%b%b}'
+                    % (dumps(genome_id), dumps(completed_at), suffix, summary_bytes)
+                )
+
+        return b"[%b]" % b",".join(json_parts)
+
     async def get_genome_result_blob(self, run_id: str, genome_id: str) -> bytes | None:
         """Fetch the pickled `results_blob` for a single `(run_id, genome_id)` pair via the composite index."""
         async with self.db.execute(
@@ -308,29 +349,34 @@ class Repository:
         if genome_ids is not None:
             if not genome_ids:
                 return []
-            placeholders = ",".join("?" for _ in genome_ids)
-            query = f"SELECT results_blob FROM run_results WHERE run_id = ? AND genome_id IN ({placeholders})"
-            params: list[str] = [run_id, *genome_ids]
+            query = """
+                SELECT results_blob
+                FROM run_results
+                WHERE run_id = ? AND genome_id IN (SELECT value FROM json_each(?))
+            """
+            params: tuple[str, ...] = (run_id, dumps(genome_ids).decode("utf-8"))
         else:
             query = "SELECT results_blob FROM run_results WHERE run_id = ?"
-            params = [run_id]
+            params = (run_id,)
 
         async with self.db.execute(query, params) as cursor:
-            rows = await cursor.fetchall()
-            return [bytes(row["results_blob"]) for row in rows]
+            cursor.row_factory = None
+            return [bytes(blob) async for (blob,) in cursor]
 
-    async def get_result_blobs_for_user(self, user_id: str, genome_ids: list[str] | None = None) -> list[bytes]:
-        """Fetch time-sorted pickled `results_blob` payloads for a user, optionally filtered by `genome_ids`."""
+    async def iter_result_blobs_for_user(
+        self, user_id: str, genome_ids: list[str] | None = None
+    ) -> AsyncIterator[bytes | memoryview]:
+        """Stream time-sorted pickled `results_blob` payloads one row at a time in O(1) memory."""
         if genome_ids:
-            placeholders = ",".join("?" for _ in genome_ids)
-            query = f"""
+            query = """
                 SELECT rr.results_blob
                 FROM run_results rr
                 JOIN runs r ON rr.run_id = r.id
-                WHERE r.user_id = ? AND rr.genome_id IN ({placeholders})
+                WHERE r.user_id = ?
+                  AND rr.genome_id IN (SELECT value FROM json_each(?))
                 ORDER BY rr.completed_at DESC
             """
-            params: list[str] = [user_id, *genome_ids]
+            params: tuple[str, ...] = (user_id, dumps(genome_ids).decode("utf-8"))
         else:
             query = """
                 SELECT rr.results_blob
@@ -339,11 +385,16 @@ class Repository:
                 WHERE r.user_id = ?
                 ORDER BY rr.completed_at DESC
             """
-            params = [user_id]
+            params = (user_id,)
 
         async with self.db.execute(query, params) as cursor:
-            rows = await cursor.fetchall()
-            return [bytes(row["results_blob"]) for row in rows]
+            cursor.row_factory = None
+            async for (blob,) in cursor:
+                yield blob
+
+    async def get_result_blobs_for_user(self, user_id: str, genome_ids: list[str] | None = None) -> list[bytes]:
+        """Fetch time-sorted pickled `results_blob` payloads for a user, optionally filtered by `genome_ids`."""
+        return [bytes(blob) async for blob in self.iter_result_blobs_for_user(user_id, genome_ids)]
 
     async def get_run_results(self, run_id: str) -> list[RunResult]:
         """Fetch full `RunResult` rows for a run."""

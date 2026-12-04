@@ -128,7 +128,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 norecursedirs = [".venv", "dist", "build", ".github", ".git", ".ruff_cache", ".hypothesis", "test-results", "playwright-report"]
-addopts = "-q --tb=short --show-capture=no -n auto --dist loadgroup"
+addopts = "-q --tb=short --show-capture=no"
 markers = [
     "e2e: browser end-to-end tests powered by pytest-playwright",
 ]

@@ -1,5 +1,6 @@
 """Configuration module."""
 
+import os
 import secrets
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,3 +37,8 @@ class Settings(BaseSettings):
 
 # Globals --------------------------------------------------------------------------------------------------------------
 settings = Settings()
+
+# Pin shared Rayon and Numba thread pools before `kaptive` / `rammappy` / `numba` initialize
+_worker_threads = str(max(1, settings.max_pipeline_workers))
+os.environ.setdefault("RAYON_NUM_THREADS", _worker_threads)
+os.environ.setdefault("NUMBA_NUM_THREADS", _worker_threads)

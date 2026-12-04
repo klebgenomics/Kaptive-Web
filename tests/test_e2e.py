@@ -116,20 +116,33 @@ def offline_page(page: Page) -> Page:
 
 @pytest.mark.e2e
 @pytest.mark.xdist_group("e2e")
-def test_guest_login_tabs_and_theme_toggle(offline_page: Page, live_server: LiveServer) -> None:
-    """Verify guest mode login, header tab navigation, and theme cycling."""
+def test_guest_login_tabs_and_theme_toggle(
+    offline_page: Page,
+    live_server: LiveServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OAuth-configured login view, guest mode, header tab navigation, and theme cycling."""
+    monkeypatch.setattr(settings, "github_client_id", "test_gh_id")
+    monkeypatch.setattr(settings, "github_client_secret", "test_gh_secret")
+    monkeypatch.setattr(settings, "orcid_client_id", "")
+    monkeypatch.setattr(settings, "orcid_client_secret", "")
+
     page = offline_page
     page.goto(live_server.base_url)
 
     auth_view = page.locator("#auth-view")
     dashboard_view = page.locator("#dashboard-view")
     expect(auth_view).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#github-login-btn")).to_be_visible()
+    expect(page.locator("#orcid-login-btn")).to_be_hidden()
+    expect(page.locator("#local-login-btn")).to_be_visible()
 
-    # Enter guest view-only mode
+    # Enter guest view-only mode (species dropdown still loads publicly)
     page.locator("#guest-btn").click()
     expect(dashboard_view).to_have_class(re.compile(r"\bactive\b"))
     expect(page.locator("#upload-lock")).to_be_visible()
     expect(page.locator("#login-nav-btn")).to_be_visible()
+    expect(page.locator("#db-list .db-card")).to_have_count(1)
 
     # Cycle theme: system -> light -> dark -> system
     theme_btn = page.locator("#theme-toggle-btn")
@@ -151,10 +164,19 @@ def test_guest_login_tabs_and_theme_toggle(offline_page: Page, live_server: Live
 
 @pytest.mark.e2e
 @pytest.mark.xdist_group("e2e")
-def test_authenticated_upload_and_serotyping_flow(offline_page: Page, live_server: LiveServer) -> None:
-    """Verify API-key login handoff, database card display, FASTA upload, and result rendering."""
+def test_local_auto_login_upload_and_serotyping_flow(
+    offline_page: Page,
+    live_server: LiveServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify out-of-the-box loopback auto-login (no OAuth or ?api_key), FASTA upload, and bdata plot."""
+    monkeypatch.setattr(settings, "github_client_id", "")
+    monkeypatch.setattr(settings, "github_client_secret", "")
+    monkeypatch.setattr(settings, "orcid_client_id", "")
+    monkeypatch.setattr(settings, "orcid_client_secret", "")
+
     page = offline_page
-    page.goto(f"{live_server.base_url}/?api_key={live_server.api_key}")
+    page.goto(live_server.base_url)
 
     expect(page.locator("#dashboard-view")).to_have_class(re.compile(r"\bactive\b"))
     expect(page.locator("#upload-lock")).to_be_hidden()
@@ -183,3 +205,15 @@ def test_authenticated_upload_and_serotyping_flow(offline_page: Page, live_serve
     expect(rows.first).to_contain_text("sample_01", timeout=10000)
     expect(rows.first).to_contain_text("KL1")
     expect(rows.first).to_contain_text("K1")
+
+    # Click View to verify local plotly.min.js v4+ decodes and renders bdata typed-array SVG traces offline
+    rows.first.locator(".view-btn").click()
+    expect(page.locator("#plotly-container svg.main-svg").first).to_be_visible(timeout=10000)
+
+    # Logging out in local mode shows Continue Locally without broken OAuth buttons
+    page.locator("#settings-nav-btn").click()
+    page.locator("#logout-btn").click()
+    expect(page.locator("#auth-view")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#local-login-btn")).to_be_visible()
+    expect(page.locator("#github-login-btn")).to_be_hidden()
+    expect(page.locator("#orcid-login-btn")).to_be_hidden()
