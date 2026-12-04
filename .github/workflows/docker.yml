@@ -18,11 +18,19 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-      - name: Install just
-        uses: extractions/setup-just@v2
-      - name: Run CI
-        run: just ci
+          cache-dependency-glob: "uv.lock"
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+      - name: Check formatting
+        run: uv run --no-sync ruff format --check src/ tests/
+      - name: Lint
+        run: uv run --no-sync ruff check src/ tests/
+      - name: Type check
+        run: uv run --no-sync ty check src/
+      - name: Install Playwright Chromium
+        run: uv run --no-sync playwright install --with-deps chromium
+      - name: Run tests
+        run: uv run --no-sync pytest
 
   build-and-push-image:
     needs: test

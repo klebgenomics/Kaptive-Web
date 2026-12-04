@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [ "master", "main" ]
+    branches: [ "master", "main", "develop" ]
   pull_request:
-    branches: [ "master", "main" ]
+    branches: [ "master", "main", "develop" ]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -16,10 +17,22 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
+          cache-dependency-glob: "uv.lock"
 
-      - name: Install just
-        uses: extractions/setup-just@v2
+      - name: Sync dependencies
+        run: uv sync --locked --dev
 
-      - name: Run CI
-        run: just ci
+      - name: Check formatting
+        run: uv run --no-sync ruff format --check src/ tests/
+
+      - name: Lint
+        run: uv run --no-sync ruff check src/ tests/
+
+      - name: Type check
+        run: uv run --no-sync ty check src/
+
+      - name: Install Playwright Chromium
+        run: uv run --no-sync playwright install --with-deps chromium
+
+      - name: Run unit, API, and Playwright E2E tests
+        run: uv run --no-sync pytest

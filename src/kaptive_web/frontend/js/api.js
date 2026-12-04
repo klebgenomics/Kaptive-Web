@@ -60,6 +60,22 @@ class KaptiveAPI {
         return await res.json();
     }
 
+    async getAuthProviders() {
+        try {
+            const res = await fetch(`${this.baseUrl}/auth/providers`, { cache: 'no-store' });
+            if (!res.ok) return { github: true, orcid: true, local_login: false, local_auto_login: false };
+            return await res.json();
+        } catch (e) {
+            return { github: true, orcid: true, local_login: false, local_auto_login: false };
+        }
+    }
+
+    async loginLocal() {
+        const res = await fetch(`${this.baseUrl}/auth/local`, { method: 'POST' });
+        if (!res.ok) throw new Error(`Local Auth Error: ${res.status}`);
+        return await res.json();
+    }
+
     async deleteMe() {
         const res = await fetch(`${this.baseUrl}/auth/me`, { 
             method: 'DELETE', 

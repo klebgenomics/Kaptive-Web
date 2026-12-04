@@ -32,6 +32,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const authView = document.getElementById('auth-view');
     const dashboardView = document.getElementById('dashboard-view');
     const guestBtn = document.getElementById('guest-btn');
+    const localLoginBtn = document.getElementById('local-login-btn');
+    const githubLoginBtn = document.getElementById('github-login-btn');
+    const orcidLoginBtn = document.getElementById('orcid-login-btn');
+    const loginSubtitle = document.getElementById('login-subtitle');
     const logoutBtn = document.getElementById('logout-btn');
     const loginNavBtn = document.getElementById('login-nav-btn');
 
@@ -398,11 +402,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    if (closeCompareModal) {
+        if (closeCompareModal) {
         closeCompareModal.addEventListener('click', () => {
             compareModal.classList.add('hidden');
             if (comparePollingInterval) {
-                clearInterval(comparePollingInterval);
+                clearTimeout(comparePollingInterval);
                 comparePollingInterval = null;
             }
             compareLoading.classList.add('hidden');
@@ -467,15 +471,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             const data = await api.startComparison(runId, genomeIds, dbKey, showAllLinks, !isLight, referenceLoci);
             const taskId = data.task_id;
 
-            if (comparePollingInterval) clearInterval(comparePollingInterval);
+            if (comparePollingInterval) clearTimeout(comparePollingInterval);
 
-            comparePollingInterval = setInterval(async () => {
+            let compareDelay = 80;
+            const pollComparison = async () => {
                 try {
                     const statusData = await api.getComparisonStatus(taskId);
                     compareProgressBar.style.width = `${statusData.progress || 0}%`;
 
                     if (statusData.status === 'completed') {
-                        clearInterval(comparePollingInterval);
                         comparePollingInterval = null;
                         compareLoading.classList.add('hidden');
 
@@ -490,16 +494,21 @@ document.addEventListener('DOMContentLoaded', async () => {
                             });
                             comparePlotContainer._resizeObserver.observe(comparePlotContainer);
                         }
-                    } else if (statusData.status === 'failed') {
-                        clearInterval(comparePollingInterval);
+                        return;
+                    }
+                    if (statusData.status === 'failed') {
                         comparePollingInterval = null;
                         compareLoadingText.textContent = "❌ Failed: " + (statusData.error || 'Unknown error');
                         compareProgressBar.style.background = "#ff4d4f";
+                        return;
                     }
                 } catch (e) {
                     console.error("Polling comparison error:", e);
                 }
-            }, 1000);
+                compareDelay = Math.min(Math.round(compareDelay * 1.8), 600);
+                comparePollingInterval = setTimeout(pollComparison, compareDelay);
+            };
+            comparePollingInterval = setTimeout(pollComparison, compareDelay);
 
         } catch (e) {
             console.error("Start comparison error:", e);
@@ -759,18 +768,41 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.history.replaceState({}, document.title, window.location.pathname);
     }
 
+    async function signInLocally() {
+        const user = await api.loginLocal();
+        api.setApiKey(user.api_key);
+        showDashboard(true, user);
+    }
+
     async function checkAuth() {
+        const providers = await api.getAuthProviders();
+        if (githubLoginBtn) githubLoginBtn.classList.toggle('hidden', !providers.github);
+        if (orcidLoginBtn) orcidLoginBtn.classList.toggle('hidden', !providers.orcid);
+        if (localLoginBtn) localLoginBtn.classList.toggle('hidden', !providers.local_login);
+        if (loginSubtitle && providers.local_login && !providers.github && !providers.orcid) {
+            loginSubtitle.textContent = 'Running in local single-user mode.';
+        }
+
         if (api.getApiKey()) {
             try {
                 const user = await api.getMe();
                 showDashboard(true, user);
+                return;
             } catch (e) {
                 api.clearApiKey();
-                showAuthView();
             }
-        } else {
-            showAuthView();
         }
+
+        if (providers.local_auto_login) {
+            try {
+                await signInLocally();
+                return;
+            } catch (e) {
+                console.error("Local auto-login failed:", e);
+            }
+        }
+
+        showAuthView();
     }
 
     function showDashboard(isAuthenticated, user = null) {
@@ -793,6 +825,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             settingsNavBtn.classList.add('hidden');
             loginNavBtn.classList.remove('hidden');
             uploadLock.classList.remove('hidden');
+            initSpeciesDropdown();
             resultsTbody.innerHTML = `<tr><td colspan="9" style="text-align: center; padding: 2rem;">Log in to view results.</td></tr>`;
         }
     }
@@ -800,6 +833,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     function showAuthView() {
         dashboardView.classList.remove('active');
         authView.classList.add('active');
+    }
+
+    if (localLoginBtn) {
+        localLoginBtn.addEventListener('click', async () => {
+            try {
+                await signInLocally();
+            } catch (e) {
+                alert("Local sign-in failed: " + e.message);
+            }
+        });
     }
 
     guestBtn.addEventListener('click', () => {
@@ -994,7 +1037,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         progressFill.style.background = 'var(--primary)';
         document.querySelector('.spinner-small').style.display = "block";
 
-        const intervalId = setInterval(async () => {
+        let pollDelay = 80;
+        const pollStatus = async () => {
             try {
                 const data = await api.checkRunStatus(runId);
                 const statusStr = (data.status || "").toLowerCase();
@@ -1009,7 +1053,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 if (statusStr === 'completed') {
-                    clearInterval(intervalId);
                     progressStatus.textContent = "✅ Completed!";
                     progressFill.style.width = '100%';
                     if (progressText) progressText.textContent = `${total} / ${total} genomes`;
@@ -1019,16 +1062,21 @@ document.addEventListener('DOMContentLoaded', async () => {
                     }, 3000);
 
                     loadResults(); // Refresh table
-                } else if (statusStr === 'failed') {
-                    clearInterval(intervalId);
+                    return;
+                }
+                if (statusStr === 'failed') {
                     progressStatus.textContent = "❌ Failed";
                     progressFill.style.background = "#ff4d4f";
                     document.querySelector('.spinner-small').style.display = "none";
+                    return;
                 }
             } catch (e) {
                 console.error("Polling error", e);
             }
-        }, 1500);
+            pollDelay = Math.min(Math.round(pollDelay * 1.8), 750);
+            setTimeout(pollStatus, pollDelay);
+        };
+        setTimeout(pollStatus, pollDelay);
     }
 
 

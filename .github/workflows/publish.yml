@@ -1,11 +1,6 @@
 # This workflow will upload a Python Package to PyPI when a release is created
 # For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python#publishing-to-package-registries
 
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
 name: Upload Python Package
 
 on:
@@ -25,11 +20,25 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-      - name: Install just
-        uses: extractions/setup-just@v2
-      - name: Run CI
-        run: just ci
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Check formatting
+        run: uv run --no-sync ruff format --check src/ tests/
+
+      - name: Lint
+        run: uv run --no-sync ruff check src/ tests/
+
+      - name: Type check
+        run: uv run --no-sync ty check src/
+
+      - name: Install Playwright Chromium
+        run: uv run --no-sync playwright install --with-deps chromium
+
+      - name: Run tests
+        run: uv run --no-sync pytest
 
   release-build:
     needs: test
@@ -45,11 +54,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install just
-        uses: extractions/setup-just@v2
-
       - name: Build release distributions
-        run: just build
+        run: uv build
 
       - name: Upload distributions
         uses: actions/upload-artifact@v4
@@ -65,8 +71,6 @@ jobs:
       # IMPORTANT: this permission is mandatory for trusted publishing
       id-token: write
 
-    # Dedicated environments with protections for publishing are strongly recommended.
-    # For more information, see: https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment#deployment-protection-rules
     environment:
       name: pypi
       url: https://pypi.org/p/kaptive-web
@@ -79,9 +83,6 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install just
-        uses: extractions/setup-just@v2
-
       - name: Retrieve release distributions
         uses: actions/download-artifact@v4
         with:
@@ -89,7 +90,7 @@ jobs:
           path: dist/
 
       - name: Publish release distributions to PyPI
-        run: just publish
+        run: uv publish
 
   github-release:
     runs-on: ubuntu-latest
@@ -103,7 +104,7 @@ jobs:
         with:
           name: release-dists
           path: dist/
-      
+
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:

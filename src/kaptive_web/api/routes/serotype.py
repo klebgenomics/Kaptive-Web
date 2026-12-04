@@ -1,32 +1,49 @@
 """Serotyping routes module."""
 
+import asyncio
+import bz2
+import gzip
+import lzma
+import pickle
 import re
+import shutil
+import tempfile
+import time
 import uuid
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import IO, Any, cast
 
+import numpy as np
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from kaptive.compare import LocusComparator
+from kaptive.core.genome import GenomeAssembly
 from kaptive.plotting import LocusComparisonPlotter, SerotypingResultPlotter
 from kaptive.serotyping import GeneState, KaptiveRow, Pha4geRow, SerotypingProblem, SerotypingResult
-from orjson import OPT_APPEND_NEWLINE, OPT_SERIALIZE_NUMPY, dumps, loads
+from orjson import OPT_APPEND_NEWLINE, OPT_SERIALIZE_NUMPY, dumps
 from pydantic import BaseModel
 
 from kaptive_web.api.routes.auth import get_current_user, get_repository
 from kaptive_web.core.responses import KaptiveORJSONResponse
 from kaptive_web.core.state import AppState
 from kaptive_web.db.repository import Repository, User
-from kaptive_web.services.pipeline import process_genomes
+from kaptive_web.services.pipeline import BufferedGenome, PipelineItem, SpooledGenome, process_genomes
 
 # Globals --------------------------------------------------------------------------------------------------------------
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/serotype", tags=["serotyping"])
 
-# Global memory cache for ephemeral locus comparison tasks
-comparison_tasks = {}
+MAX_COMPARISON_TASKS = 32
+COMPARISON_TTL_SECONDS = 600.0
+MAX_CONCURRENT_SPOOLS = 16
+MAX_IN_MEMORY_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MB fast-path before spilling uploads to disk
+
+# Bounded LRU + TTL cache for ephemeral locus comparison tasks
+comparison_tasks: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
 # Models ---------------------------------------------------------------------------------------------------------------
@@ -48,19 +65,60 @@ class CompareRequest(BaseModel):
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
+def _evict_stale_comparison_tasks(now: float | None = None, *, reserve_slot: bool = False) -> None:
+    """Evict expired (>TTL) and overflow comparison tasks so `result_bytes` never accumulate."""
+    ts = time.monotonic() if now is None else now
+    expired = [tid for tid, entry in comparison_tasks.items() if ts - entry["created_at"] > COMPARISON_TTL_SECONDS]
+    for tid in expired:
+        comparison_tasks.pop(tid, None)
+
+    limit = MAX_COMPARISON_TASKS - 1 if reserve_slot else MAX_COMPARISON_TASKS
+    while len(comparison_tasks) > max(0, limit):
+        comparison_tasks.popitem(last=False)
+
+
+def parse_genome_upload(u_file: UploadFile, genome_id: str, original_fname: str) -> GenomeAssembly:
+    """Parse a raw or compressed (.gz, .bz2, .xz) UploadFile stream into a GenomeAssembly."""
+    lower_name = original_fname.lower()
+    stream: IO[bytes] = u_file.file
+    if lower_name.endswith(".gz"):
+        stream = cast(IO[bytes], gzip.GzipFile(fileobj=u_file.file, mode="rb"))
+    elif lower_name.endswith(".bz2"):
+        stream = cast(IO[bytes], bz2.BZ2File(u_file.file, mode="rb"))
+    elif lower_name.endswith(".xz"):
+        stream = cast(IO[bytes], lzma.LZMAFile(u_file.file, mode="rb"))
+
+    return GenomeAssembly.from_stream(stream, id_=genome_id.encode("utf-8"))
+
+
+def _spool_upload_to_disk(u_file: UploadFile, dest_path: Path, prefix: bytes = b"") -> None:
+    """Stream raw uploaded bytes onto disk without decompressing into RAM."""
+    with dest_path.open("wb") as dst_fh:
+        if prefix:
+            dst_fh.write(prefix)
+        else:
+            u_file.file.seek(0)
+        shutil.copyfileobj(u_file.file, dst_fh, length=1024 * 1024)
+
+
 def summarise_result(result: SerotypingResult) -> str:
     """Generates a markdown-formatted text report of the serotyping result."""
+    genome_str = result.genome.decode("utf-8")
+    best_locus_str = result.best_locus_name.decode("utf-8")
+    pheno_str = result.phenotype.decode("utf-8")
+    has_len_disc = result.length_discrepancy is not None and not np.isnan(result.length_discrepancy)
+
     lines = [
-        f"**Genome:** {result.genome}",
-        f"**Best Match:** {result.best_locus_name} ({'Typeable' if result.typeable else 'Untypeable'})",
-        f"**Phenotype:** {result.phenotype or 'Unknown'}",
+        f"**Genome:** {genome_str}",
+        f"**Best Match:** {best_locus_str} ({'Typeable' if result.typeable else 'Untypeable'})",
+        f"**Phenotype:** {pheno_str or 'Unknown'}",
         "\n### Match Statistics",
         f"- **Score:** {result.best_locus_score:.2f}",
         f"- **Completeness:** {result.best_locus_completeness * 100:.2f}%",
         f"- **Coverage:** {result.percent_coverage:.2f}%",
         f"- **Identity:** {result.percent_identity:.2f}%",
         f"- **Length Discrepancy:** {result.length_discrepancy:.2f}"
-        if result.length_discrepancy is not None
+        if has_len_disc
         else "- **Length Discrepancy:** N/A",
         "\n### Problems",
     ]
@@ -88,12 +146,11 @@ def summarise_result(result: SerotypingResult) -> str:
         GeneState.NOVEL.value: "Novel",
     }
 
-    # Sort genes by expected position
     expected_genes = []
     extra_genes = []
 
     for i in range(len(result.gene_hits)):
-        name = result.gene_hits.gene_ids[i]
+        name = result.gene_hits.gene_ids[i].decode("utf-8")
         identity = result.protein_identities[i]
         coverage = result.gene_hits.coverages[i]
 
@@ -115,15 +172,13 @@ def summarise_result(result: SerotypingResult) -> str:
         else:
             extra_genes.append(line)
 
-    # expected_genes.sort(key=lambda x: x[0])
-
     for _, line in expected_genes:
         lines.append(line)
 
-    if result.missing_expected_genes:
+    if len(result.missing_expected_genes) > 0:
         lines.append("\n### Missing Expected Genes")
-        for gene in result.missing_expected_genes:
-            lines.append(f"- **{gene}**: Missing")
+        for gene_bytes in result.missing_expected_genes.tolist():
+            lines.append(f"- **{bytes(gene_bytes).decode('utf-8')}**: Missing")
 
     if extra_genes:
         lines.append("\n### Extra/Unexpected Genes")
@@ -132,7 +187,7 @@ def summarise_result(result: SerotypingResult) -> str:
 
     lines.append("\n### Locus Coordinates")
     for i in range(len(result.locus_pieces)):
-        ctg = result.locus_seqs.ids[i]
+        ctg = result.locus_seqs.ids[i].decode("utf-8")
         s = result.locus_pieces.starts[i]
         e = result.locus_pieces.ends[i]
         strand = "+" if result.locus_pieces.strands[i] > 0 else "-"
@@ -153,58 +208,65 @@ async def run_locus_comparison_task(
 ) -> None:
     """Run locus comparison task in background."""
     try:
-        results = await repo.get_run_results(run_id)
-        # Filter to requested genomes
-        target_results = [r for r in results if r.genome_id in genome_ids]
+        blobs = await repo.get_run_result_blobs(run_id, genome_ids)
 
-        # Parse into SerotypingResult objects
-        serotyping_results = []
-        for r in target_results:
-            parsed = loads(r.results_json)
+        serotyping_results: list[SerotypingResult] = []
+        for blob in blobs:
+            parsed: dict[str, SerotypingResult] = pickle.loads(blob)
             if database_key in parsed:
-                res = SerotypingResult.from_dict(parsed[database_key])
-                serotyping_results.append(res)
+                serotyping_results.append(parsed[database_key])
 
-        comparison_tasks[task_id]["progress"] = 25.0
-
-        if len(serotyping_results) < 2:
-            comparison_tasks[task_id]["status"] = "failed"
-            comparison_tasks[task_id]["error"] = "Not enough valid results found for comparison."
+        if (task := comparison_tasks.get(task_id)) is None:
             return
+        task["progress"] = 25.0
 
-        # Extract generalized locus data
         locus_inputs = [res.to_locus_data() for res in serotyping_results]
 
         # Include reference loci from the database
         run = await repo.get_run(run_id)
         if run and run.species in AppState.databases and database_key in AppState.databases[run.species]:
             db = AppState.databases[run.species][database_key]
-
-            ref_locus_names = set(reference_loci or [])
-
-            for loc_name in ref_locus_names:
+            for loc_name in set(reference_loci or []):
                 try:
                     locus_inputs.append(db.get_locus_data(loc_name))
                 except ValueError:
                     pass
 
-        comparison_tasks[task_id]["progress"] = 50.0
+        if len(locus_inputs) < 2:
+            if (task := comparison_tasks.get(task_id)) is not None:
+                task["status"] = "failed"
+                task["error"] = "Not enough valid results found for comparison."
+            return
+
+        if (task := comparison_tasks.get(task_id)) is None:
+            return
+        task["progress"] = 50.0
 
         comparator = LocusComparator()
-        comparisons = comparator(locus_inputs)
+        comparisons = await asyncio.to_thread(comparator, locus_inputs)
 
-        comparison_tasks[task_id]["progress"] = 75.0
+        if (task := comparison_tasks.get(task_id)) is None:
+            return
+        task["progress"] = 75.0
 
         plotter = LocusComparisonPlotter()
-        fig = plotter(comparisons=comparisons, dark_mode=dark_mode, show_all_links=show_all_links)
+        fig = await asyncio.to_thread(
+            plotter,
+            comparisons=comparisons,
+            dark_mode=dark_mode,
+            show_all_links=show_all_links,
+        )
+        fig_bytes = dumps(fig.to_plotly_json(), option=OPT_SERIALIZE_NUMPY)
 
-        comparison_tasks[task_id]["progress"] = 100.0
-        comparison_tasks[task_id]["status"] = "completed"
-        comparison_tasks[task_id]["result"] = loads(fig.to_json())
+        if (task := comparison_tasks.get(task_id)) is not None:
+            task["progress"] = 100.0
+            task["status"] = "completed"
+            task["result_bytes"] = fig_bytes
 
     except Exception as e:
-        comparison_tasks[task_id]["status"] = "failed"
-        comparison_tasks[task_id]["error"] = str(e)
+        if (task := comparison_tasks.get(task_id)) is not None:
+            task["status"] = "failed"
+            task["error"] = str(e)
 
 
 async def get_target_serotyping_result(
@@ -214,63 +276,44 @@ async def get_target_serotyping_result(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> SerotypingResult:
-    """Reusable dependency to extract and deserialize a specific SerotypingResult."""
+    """Reusable dependency to fetch and unpickle a single `(run_id, genome_id)` SerotypingResult."""
     run = await repo.get_run(run_id)
     if not run or run.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized or run not found.")
 
-    # Get results for the run
-    results = await repo.get_run_results(run_id)
-    target_res = next((r for r in results if r.genome_id == genome_id), None)
-    if not target_res:
+    blob = await repo.get_genome_result_blob(run_id, genome_id)
+    if blob is None:
         raise HTTPException(status_code=404, detail="Genome result not found.")
 
-    parsed_json = loads(target_res.results_json)
-    if database_key not in parsed_json:
+    try:
+        parsed_results: dict[str, SerotypingResult] = pickle.loads(blob)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to deserialize result: {e}")
+
+    if database_key not in parsed_results:
         raise HTTPException(
             status_code=404,
             detail=f"Database {database_key} not found for this genome.",
         )
 
-    try:
-        return SerotypingResult.from_dict(parsed_json[database_key])
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to deserialize result: {str(e)}")
+    return parsed_results[database_key]
 
 
 # Router GET -----------------------------------------------------------------------------------------------------------
 @router.get("/species", response_class=KaptiveORJSONResponse)
 async def get_species() -> list[str]:
     """Returns a list of all installed species."""
-    return list(AppState.databases.keys())
+    return sorted(AppState.databases.keys())
 
 
-@router.get("/databases/{species}", response_class=KaptiveORJSONResponse)
-async def get_databases(species: str) -> list[dict[str, Any]]:
-    """Fetches metadata for all loaded databases for a species."""
-    if species not in AppState.databases:
+@router.get("/databases/{species}")
+async def get_databases(species: str) -> Response:
+    """Returns pre-serialized JSON metadata for all loaded databases of a species."""
+    try:
+        payload = AppState.get_databases_json(species)
+    except KeyError:
         raise HTTPException(status_code=400, detail=f"Species '{species}' is not supported or initialized.")
-
-    db_info = []
-    for key, db in AppState.databases[species].items():
-        meta = db.metadata
-        db_info.append(
-            {
-                "key": key,
-                "name": meta.name,
-                "version": meta.version,
-                "organism": meta.organism,
-                "doi": meta.doi,
-                "antigen": meta.antigen,
-                "pathway": meta.pathway,
-                "loci_count": len(db.loci),
-                "genes_count": len(db.genes),
-                "contact": meta.contact,
-                "loci_names": list(db.loci.ids),
-            }
-        )
-
-    return db_info
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/runs", response_class=KaptiveORJSONResponse)
@@ -279,8 +322,7 @@ async def list_runs(
     repo: Repository = Depends(get_repository),
 ) -> list[Any]:
     """Lists all past serotyping runs for the current user."""
-    runs = await repo.get_runs_for_user(current_user.id)
-    return runs
+    return await repo.get_runs_for_user(current_user.id)
 
 
 @router.get("/runs/{run_id}", response_class=KaptiveORJSONResponse)
@@ -290,7 +332,7 @@ async def get_run_results(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> Response:
-    """Fetches the status and optionally detailed results for a specific run."""
+    """Fetches the status and optionally lightweight per-genome summaries for a specific run."""
     run = await repo.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found.")
@@ -310,19 +352,16 @@ async def get_run_results(
         }
         return Response(content=dumps(meta), media_type="application/json")
 
-    results = await repo.get_run_results(run_id)
+    summaries = await repo.get_run_summaries(run_id)
+    results_bytes = b"{%b}" % b",".join(b"%b: %b" % (dumps(r.genome_id), r.summary_json) for r in summaries)
 
-    # Manually construct JSON using lightning-fast byte concatenation
-    results_bytes = b"{%b}" % b",".join(b"%b: %b" % (dumps(r.genome_id), r.results_json) for r in results)
-
-    # Construct metadata bytes, strip the closing '}', and attach our results mapping
     meta = {
         "run_id": run.id,
         "status": run.status,
         "species": run.species,
         "created_at": run.created_at,
         "total_genomes": run.total_genomes,
-        "completed_genomes": len(results),
+        "completed_genomes": len(summaries),
     }
     meta_bytes = dumps(meta)
     final_bytes = b'%b, "results": %b}' % (meta_bytes[:-1], results_bytes)
@@ -333,45 +372,24 @@ async def get_run_results(
     )
 
 
-@router.get("/results", response_class=KaptiveORJSONResponse)
+@router.get("/results")
 async def get_all_results(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> Response:
-    """Fetches a flattened, time-sorted list of all genome results for the current user."""
-    results = await repo.get_all_results_for_user(current_user.id)
-    runs = await repo.get_runs_for_user(current_user.id)
-    run_species_map = {run.id: run.species for run in runs}
-    run_name_map = {run.id: run.name for run in runs}
-
-    # Structure into a flat list using byte concatenation for a massive performance boost
-    json_parts = []
-    for res in results:
-        meta = {
-            "genome_id": res.genome_id,
-            "completed_at": res.completed_at,
-            "run_id": res.run_id,
-            "run_name": run_name_map.get(res.run_id) or res.run_id,
-            "species": run_species_map.get(res.run_id, "Unknown"),
-        }
-        meta_bytes = dumps(meta)
-
-        # Slice off closing brace and inject the raw BLOB dictionary
-        row_bytes = b'%b, "databases": %b}' % (meta_bytes[:-1], res.results_json)
-        json_parts.append(row_bytes)
-
-    final_json = b"[%b]" % b",".join(json_parts)
-    return Response(content=final_json, media_type="application/json")
+    """Fetches a flattened, time-sorted list of lightweight genome summaries in a single SQL JOIN."""
+    payload = await repo.get_all_results_json_for_user(current_user.id)
+    return Response(content=payload, media_type="application/json")
 
 
-@router.get("/plot/{run_id}/{genome_id}/{database_key}", response_class=KaptiveORJSONResponse)
+@router.get("/plot/{run_id}/{genome_id}/{database_key}")
 async def get_plot(
     dark_mode: bool = False, result_obj: SerotypingResult = Depends(get_target_serotyping_result)
-) -> dict[str, Any]:  # noqa: E501
-    """Generates a Plotly JSON schema for the frontend."""
+) -> Response:
+    """Generates a single-pass serialized Plotly JSON schema for the frontend."""
     plotter = SerotypingResultPlotter()
     fig = plotter(result_obj, dark_mode=dark_mode)
-    return loads(fig.to_json())
+    return Response(content=dumps(fig.to_plotly_json(), option=OPT_SERIALIZE_NUMPY), media_type="application/json")
 
 
 @router.get(
@@ -396,11 +414,16 @@ async def start_comparison(
     if not run or run.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized or run not found.")
 
+    now = time.monotonic()
+    _evict_stale_comparison_tasks(now, reserve_slot=True)
+
     task_id = str(uuid.uuid4())
     comparison_tasks[task_id] = {
+        "user_id": current_user.id,
+        "created_at": now,
         "status": "running",
         "progress": 0.0,
-        "result": None,
+        "result_bytes": None,
         "error": None,
     }
 
@@ -420,11 +443,35 @@ async def start_comparison(
 
 
 @router.get("/compare/{task_id}")
-async def get_comparison_status(task_id: str) -> dict[str, Any]:
-    """Gets the status of a comparison task."""
-    if task_id not in comparison_tasks:
+async def get_comparison_status(
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    """Gets the status of a comparison task, popping terminal payloads on delivery."""
+    _evict_stale_comparison_tasks()
+
+    task = comparison_tasks.get(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    return comparison_tasks[task_id]
+    if task.get("user_id") != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to view this comparison task.")
+
+    status = task["status"]
+    if status == "completed" and task.get("result_bytes") is not None:
+        comparison_tasks.pop(task_id, None)
+        payload = b'{"status":"completed","progress":100.0,"result":%b,"error":null}' % task["result_bytes"]
+        return Response(content=payload, media_type="application/json")
+
+    if status == "failed":
+        comparison_tasks.pop(task_id, None)
+
+    meta = {
+        "status": status,
+        "progress": task["progress"],
+        "result": None,
+        "error": task["error"],
+    }
+    return Response(content=dumps(meta), media_type="application/json")
 
 
 @router.post("/{species}", response_class=KaptiveORJSONResponse)
@@ -438,9 +485,8 @@ async def submit_serotyping_job(
 ) -> dict[str, Any]:
     """Submits a batch of genome FASTA files for in silico serotyping.
 
-    Saves files temporarily, creates a Run record, and launches a background task.
+    Spools raw uploaded files onto disk, creates a Run record, and launches a bounded-RAM background task.
     """
-    # Ensure the species pipeline is initialized
     try:
         AppState.get_serotypers(species)
     except KeyError:
@@ -455,63 +501,95 @@ async def submit_serotyping_job(
     if len(files) > 1000:
         raise HTTPException(status_code=400, detail="Maximum 1000 files allowed per run.")
 
-    # Create run record
     run = await repo.create_run(current_user.id, species, len(files), run_name)
+    spool_dir: Path | None = None
+    spool_sem = asyncio.Semaphore(MAX_CONCURRENT_SPOOLS)
+    in_memory_bytes = 0
 
-    import asyncio
-    from typing import Any
+    def _ensure_spool_dir() -> Path:
+        nonlocal spool_dir
+        if spool_dir is None:
+            spool_dir = Path(tempfile.mkdtemp(prefix=f"kaptive_run_{run.id}_"))
+        return spool_dir
 
-    from kaptive.core.genome import GenomeAssembly
+    async def _spool_one(u_file: UploadFile, dest_path: Path, prefix: bytes = b"") -> None:
+        async with spool_sem:
+            await asyncio.to_thread(_spool_upload_to_disk, u_file, dest_path, prefix)
 
-    def _parse(u_file: Any, fname: str, original_fname: str) -> GenomeAssembly:  # noqa: ANN401
-        import bz2
-        import gzip
-        import lzma
+    queued_items: list[PipelineItem] = []
+    spool_tasks = []
+    seen_filenames: set[str] = set()
 
-        file_obj = u_file.file
-        if original_fname.endswith(".gz"):
-            file_obj = gzip.GzipFile(fileobj=u_file.file, mode="rb")
-        elif original_fname.endswith(".bz2"):
-            file_obj = bz2.BZ2File(u_file.file, mode="rb")
-        elif original_fname.endswith(".xz"):
-            file_obj = lzma.LZMAFile(u_file.file, mode="rb")
+    try:
+        for idx, upload_file in enumerate(files):
+            raw_filename = upload_file.filename or "unknown.fasta"
+            filename = re.sub(r"[^\w.-]", "_", raw_filename)
 
-        # Parse directly from the binary stream, bypassing temporary file writes
-        return GenomeAssembly.from_stream(cast(IO[bytes], file_obj), id_=fname)
+            if m := GenomeAssembly._SEQUENCE_FILE_REGEX.search(filename):
+                filename = filename[: m.start()]
 
-    async def _parse_async(u_file: Any, fname: str, original_fname: str) -> GenomeAssembly:  # noqa: ANN401
-        return await asyncio.to_thread(_parse, u_file, fname, original_fname)
+            if not filename or filename.strip("._-") == "":
+                filename = f"genome_{uuid.uuid4().hex[:8]}"
 
-    parse_tasks = []
-    seen_filenames = set()
-    for upload_file in files:
-        # Use the original filename to track genome ID, fallback to something random
-        raw_filename = upload_file.filename or "unknown.fasta"
+            original_base = filename
+            counter = 1
+            while filename in seen_filenames:
+                filename = f"{original_base}_{counter}"
+                counter += 1
+            seen_filenames.add(filename)
 
-        # Sanitize filename: replace anything that isn't alphanumeric, a dash, or a dot with an underscore
-        filename = re.sub(r"[^\w.-]", "_", raw_filename)
+            known_size = upload_file.size
+            if known_size is not None and in_memory_bytes + known_size <= MAX_IN_MEMORY_UPLOAD_BYTES:
+                payload = await upload_file.read()
+                in_memory_bytes += len(payload)
+                queued_items.append(
+                    BufferedGenome(
+                        genome_id=filename,
+                        raw_filename=raw_filename,
+                        payload=payload,
+                    )
+                )
+            elif known_size is None and in_memory_bytes < MAX_IN_MEMORY_UPLOAD_BYTES:
+                remaining = MAX_IN_MEMORY_UPLOAD_BYTES - in_memory_bytes
+                probe = await upload_file.read(remaining + 1)
+                if len(probe) <= remaining:
+                    in_memory_bytes += len(probe)
+                    queued_items.append(
+                        BufferedGenome(
+                            genome_id=filename,
+                            raw_filename=raw_filename,
+                            payload=probe,
+                        )
+                    )
+                else:
+                    spool_path = _ensure_spool_dir() / f"{idx:04d}.bin"
+                    queued_items.append(
+                        SpooledGenome(
+                            genome_id=filename,
+                            raw_filename=raw_filename,
+                            spool_path=spool_path,
+                        )
+                    )
+                    spool_tasks.append(_spool_one(upload_file, spool_path, prefix=probe))
+            else:
+                spool_path = _ensure_spool_dir() / f"{idx:04d}.bin"
+                queued_items.append(
+                    SpooledGenome(
+                        genome_id=filename,
+                        raw_filename=raw_filename,
+                        spool_path=spool_path,
+                    )
+                )
+                spool_tasks.append(_spool_one(upload_file, spool_path))
 
-        # Strip sequence file extensions (and optional compression suffixes)
-        if m := GenomeAssembly._SEQUENCE_FILE_REGEX.search(filename):
-            filename = filename[: m.start()]
+        if spool_tasks:
+            await asyncio.gather(*spool_tasks)
+    except Exception:
+        if spool_dir is not None:
+            shutil.rmtree(spool_dir, ignore_errors=True)
+        raise
 
-        if not filename or filename.strip("._-") == "":
-            filename = f"genome_{uuid.uuid4().hex[:8]}"
-
-        # Deduplicate identical filenames in the same batch
-        original_base = filename
-        counter = 1
-        while filename in seen_filenames:
-            filename = f"{original_base}_{counter}"
-            counter += 1
-        seen_filenames.add(filename)
-
-        parse_tasks.append(_parse_async(upload_file, filename, raw_filename))
-
-    genomes = await asyncio.gather(*parse_tasks)
-
-    # Launch background task
-    background_tasks.add_task(process_genomes, run.id, species, genomes)
+    background_tasks.add_task(process_genomes, run.id, species, queued_items, spool_dir)
 
     return {
         "message": "Job submitted successfully.",
@@ -527,18 +605,14 @@ async def download_jsonl(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a JSONL download for selected genomes."""
-    results = await repo.get_all_results_for_user(current_user.id)
+    """Streams a JSONL download for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    # Filter by selected genomes
-    if selected_set := set(request.genome_ids):
-        results = [r for r in results if r.genome_id in selected_set]
-
-    def iter_jsonl() -> Iterator[bytes]:
-        for res in results:
-            # Unpack the stored BLOB dictionary and yield each result independently
-            for result_dict in loads(res.results_json).values():
-                yield dumps(result_dict, option=OPT_APPEND_NEWLINE | OPT_SERIALIZE_NUMPY)
+    async def iter_jsonl() -> AsyncIterator[bytes]:
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
+            parsed: dict[str, SerotypingResult] = pickle.loads(blob)
+            for res_obj in parsed.values():
+                yield dumps(res_obj.to_dict(), option=OPT_APPEND_NEWLINE | OPT_SERIALIZE_NUMPY)
 
     return StreamingResponse(
         content=iter_jsonl(),
@@ -553,17 +627,15 @@ async def download_tsv(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a combined TSV report for selected genomes."""
-    results = await repo.get_all_results_for_user(current_user.id)
-    if selected_set := set(request.genome_ids):
-        results = [r for r in results if r.genome_id in selected_set]
+    """Streams a combined TSV report for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    def iter_tsv() -> Iterator[bytes]:
+    async def iter_tsv() -> AsyncIterator[bytes]:
         yield KaptiveRow.header()
-        for res in results:
-            for res_dict in loads(res.results_json).values():
-                res_obj = SerotypingResult.from_dict(res_dict)
-                yield bytes(KaptiveRow.from_result(res_obj))  # KaptiveRow has a __bytes__() method
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
+            parsed: dict[str, SerotypingResult] = pickle.loads(blob)
+            for res_obj in parsed.values():
+                yield bytes(KaptiveRow.from_result(res_obj))
 
     return StreamingResponse(
         content=iter_tsv(),
@@ -578,20 +650,18 @@ async def download_pha4ge(
     current_user: User = Depends(get_current_user),
     repo: Repository = Depends(get_repository),
 ) -> StreamingResponse:
-    """Generates a combined PHA4GE TSV report for selected genomes."""
-    results = await repo.get_all_results_for_user(current_user.id)
-    if selected_set := set(request.genome_ids):
-        results = [r for r in results if r.genome_id in selected_set]
+    """Streams a combined PHA4GE TSV report for selected genomes in O(1) memory."""
+    target_ids = request.genome_ids or None
 
-    def iter_tsv() -> Iterator[bytes]:
+    async def iter_pha4ge() -> AsyncIterator[bytes]:
         yield Pha4geRow.header()
-        for res in results:
-            for res_dict in loads(res.results_json).values():
-                res_obj = SerotypingResult.from_dict(res_dict)
-                yield bytes(Pha4geRow.from_result(res_obj))  # Pha4geRow has a __bytes__() method
+        async for blob in repo.iter_result_blobs_for_user(current_user.id, target_ids):
+            parsed: dict[str, SerotypingResult] = pickle.loads(blob)
+            for res_obj in parsed.values():
+                yield bytes(Pha4geRow.from_result(res_obj))
 
     return StreamingResponse(
-        content=iter_tsv(),
+        content=iter_pha4ge(),
         media_type="text/tab-separated-values",
         headers={"Content-Disposition": 'attachment; filename="kaptive_results.pha4ge"'},
     )
