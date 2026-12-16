@@ -737,12 +737,17 @@ wheels = [
 
 [[package]]
 name = "kaptive"
-source = { editable = "../Kaptive" }
+version = "3.4.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "gb-io" },
     { name = "numba" },
     { name = "numpy" },
     { name = "rammappy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/81/f8/000193be076cdd5271a8dad12a5df4303e318a7476d92faabb124f1258cc/kaptive-3.4.0.tar.gz", hash = "sha256:73ea1c29b961b2718ce2eaf2a8b4aab61163ea2e2e7549f5836dd78d37dd027f", size = 366772, upload-time = "2026-12-16T06:11:59.74Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a8/0a/366e7018a17f360df855ae48f4415c388617ab8445060c5fd0940a4e3948/kaptive-3.4.0-py3-none-any.whl", hash = "sha256:cd3461d82c2b3b1b6e77f94adb76d9282ad89fc5b196a7b3082c44caab8c8bd1", size = 137106, upload-time = "2026-12-16T06:11:58.586Z" },
 ]
 
 [package.optional-dependencies]
@@ -751,56 +756,6 @@ json = [
 ]
 plot = [
     { name = "plotly" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "gb-io", specifier = ">=0.4" },
-    { name = "numba", specifier = ">=0.62" },
-    { name = "numpy", specifier = ">=2.4" },
-    { name = "orjson", marker = "extra == 'all'" },
-    { name = "orjson", marker = "extra == 'json'" },
-    { name = "plotly", marker = "extra == 'all'" },
-    { name = "plotly", marker = "extra == 'plot'" },
-    { name = "rammappy", specifier = ">=0.3.0" },
-]
-provides-extras = ["all", "json", "plot"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "hypothesis" },
-    { name = "kaptive", extras = ["all"] },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "prek" },
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "pytest-testmon" },
-    { name = "pytest-xdist" },
-    { name = "ruff" },
-    { name = "ty" },
-    { name = "zensical" },
-]
-docs = [
-    { name = "kaptive", extras = ["all"] },
-    { name = "mkdocstrings", extras = ["python"] },
-    { name = "zensical" },
-]
-lint = [
-    { name = "kaptive", extras = ["all"] },
-    { name = "prek" },
-    { name = "ruff" },
-]
-test = [
-    { name = "hypothesis" },
-    { name = "kaptive", extras = ["all"] },
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "pytest-testmon" },
-    { name = "pytest-xdist" },
-]
-typing = [
-    { name = "kaptive", extras = ["all"] },
-    { name = "ty" },
 ]
 
 [[package]]
@@ -858,7 +813,7 @@ requires-dist = [
     { name = "fastapi" },
     { name = "httpx2", specifier = ">=2.5.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
-    { name = "kaptive", extras = ["json", "plot"], editable = "../Kaptive" },
+    { name = "kaptive", extras = ["json", "plot"], specifier = ">=3.4.0" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "python-multipart" },
     { name = "structlog", specifier = ">=26.1.0" },
