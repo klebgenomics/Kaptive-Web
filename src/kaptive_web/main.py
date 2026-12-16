@@ -1,11 +1,14 @@
 """Main application module."""
 
 import argparse
+import gzip
+import hashlib
 import secrets
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from importlib.metadata import metadata as importlib_metadata
+from importlib.resources import files as resource_files
 from pathlib import Path
 
 import structlog
@@ -14,11 +17,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from prometheus_fastapi_instrumentator import Instrumentator
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.types import Scope
 
 from kaptive_web.api.routes import auth, serotype
 from kaptive_web.core.config import settings
@@ -45,6 +48,20 @@ try:
 except Exception:
     _KAPTIVE_VERSION = None
 
+_PLOTLY_JS_PATH = Path(str(resource_files("plotly").joinpath("package_data", "plotly.min.js")))
+_PLOTLY_BUNDLE_CACHE: tuple[bytes, bytes, str] | None = None
+
+
+def _get_plotly_bundle() -> tuple[bytes, bytes, str]:
+    """Load and pre-compress `plotly.min.js` once in memory (`(raw_bytes, gzip_bytes, etag)`)."""
+    global _PLOTLY_BUNDLE_CACHE
+    if _PLOTLY_BUNDLE_CACHE is None:
+        raw_bytes = _PLOTLY_JS_PATH.read_bytes()
+        gzip_bytes = gzip.compress(raw_bytes, compresslevel=6)
+        etag = f'"{hashlib.blake2b(raw_bytes, digest_size=8).hexdigest()}"'
+        _PLOTLY_BUNDLE_CACHE = (raw_bytes, gzip_bytes, etag)
+    return _PLOTLY_BUNDLE_CACHE
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -54,10 +71,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await Repository.connect(db_path)
     repo = Repository(db_path)
     await repo.init_db()
-    # 2. Pre-load Serotyper Pipelines into Memory
+    # 2. Pre-compress static Plotly bundle and load/warm Serotyper pipelines
+    _get_plotly_bundle()
     AppState.load_databases()
     yield
-    # Clean up resources if necessary on shutdown
     logger.info(f"Shutting down {settings.app_name}...")
     await Repository.close()
 
@@ -66,13 +83,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title=settings.app_name,
     summary=_SUMMARY,
-    # description=_DESCRIPTION,
     version=_VERSION,
     default_response_class=KaptiveORJSONResponse,
     lifespan=lifespan,
     docs_url="/docs",
     middleware=[
-        Middleware(GZipMiddleware, minimum_size=1000),
+        Middleware(GZipMiddleware, minimum_size=1000, compresslevel=5),
         Middleware(
             CORSMiddleware,
             allow_origins=getattr(settings, "cors_origins", ["http://localhost:8000", "http://127.0.0.1:8000"]),
@@ -84,9 +100,6 @@ app = FastAPI(
     ],
     routes=[],
 )
-
-# Initialize Prometheus Metrics
-Instrumentator().instrument(app).expose(app)
 
 
 @app.exception_handler(RequestValidationError)
@@ -112,12 +125,41 @@ def get_version() -> dict[str, str | None]:
 @app.get("/api/about")
 def get_about() -> dict[str, str]:
     """Get the about information."""
-    # Fix the logo path so the web frontend can load it correctly from the static mount
     return {"content": _DESCRIPTION.replace('src="src/kaptive_web/frontend/logo.png"', 'src="logo.png"')}
 
 
+@app.get("/vendor/plotly.min.js")
+def get_plotly_js(request: Request) -> Response:
+    """Serve pre-compressed bundled plotly.min.js in O(1) CPU with ETag support."""
+    raw_bytes, gzip_bytes, etag = _get_plotly_bundle()
+    base_headers = {
+        "ETag": etag,
+        "Cache-Control": "public, max-age=86400",
+        "Vary": "Accept-Encoding",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=base_headers)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(
+            content=gzip_bytes,
+            media_type="application/javascript",
+            headers={**base_headers, "Content-Encoding": "gzip"},
+        )
+    return Response(content=raw_bytes, media_type="application/javascript", headers=base_headers)
+
+
+class RevalidatingStaticFiles(StaticFiles):
+    """StaticFiles mount that sets Cache-Control: no-cache so browsers always revalidate ETag on UI updates."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        """Attach Cache-Control: no-cache to served frontend assets."""
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+
 # Mount the static frontend
-app.mount("/", StaticFiles(directory=Path(__file__).parent / "frontend", html=True), name="frontend")
+app.mount("/", RevalidatingStaticFiles(directory=Path(__file__).parent / "frontend", html=True), name="frontend")
 
 
 # CLI entry point ------------------------------------------------------------------------------------------------------
